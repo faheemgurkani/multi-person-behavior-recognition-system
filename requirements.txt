@@ -1,0 +1,11 @@
+grpcio
+grpcio-tools
+protobuf
+opencv-python
+numpy
+ultralytics
+torch>=1.12.0
+torchvision
+# mmcv
+# mmpose
+# mmaction2 

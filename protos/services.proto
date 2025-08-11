@@ -1,0 +1,102 @@
+syntax = "proto3";
+package offline;
+
+message Frame {
+  bytes data = 1; // JPEG-encoded frame bytes
+  int64 timestamp = 2;
+}
+
+message BoundingBox {
+  int32 x1 = 1;
+  int32 y1 = 2;
+  int32 x2 = 3;
+  int32 y2 = 4;
+  float score = 5;
+  int32 class_id = 6; // person -> typically 0 or 1 depending on detector
+}
+
+message DetectionResult {
+  repeated BoundingBox boxes = 1;
+}
+
+message Crop {
+  bytes data = 1; // cropped JPEG bytes
+  int32 track_temp = 2; // optional
+}
+
+message Keypoint {
+  float x = 1;
+  float y = 2;
+  float score = 3;
+}
+
+message Keypoints {
+  repeated Keypoint kps = 1; // flattened
+  int32 person_id = 2;
+}
+
+message Track {
+  int32 track_id = 1;
+  repeated BoundingBox boxes = 2;
+}
+
+message Tracks {
+  repeated Track tracks = 1;
+}
+
+message FeatureSequence {
+  int32 track_id = 1;
+  repeated float features = 2; // flattened feature vector per window
+}
+
+message BehaviorResult {
+  int32 track_id = 1;
+  string label = 2; // e.g., "listening", "working", "distracted"
+  float confidence = 3;
+}
+
+message BehaviorResults {
+  repeated BehaviorResult behaviors = 1;
+}
+
+message SceneSummary {
+  int32 total_people = 1;
+  int32 listening_count = 2;
+  int32 working_count = 3;
+  float listening_ratio = 4;
+}
+
+message Ack { bool ok = 1; string msg = 2; }
+
+// Services
+service DetectionService {
+  rpc DetectFrame(Frame) returns (DetectionResult);
+}
+
+service TrackingService {
+  rpc UpdateDetections(DetectionResult) returns (Tracks);
+}
+
+service PoseService {
+  rpc EstimatePose(Crop) returns (Keypoints);
+}
+
+service FeatureService {
+  rpc ExtractFeatures(Tracks) returns (FeatureSequence);
+}
+
+service BehaviorService {
+  rpc PredictBehavior(FeatureSequence) returns (BehaviorResult);
+}
+
+service AggregationService {
+  rpc AggregateBehaviors(BehaviorResults) returns (SceneSummary);
+}
+ 
+service StorageService {
+  rpc LogResult(BehaviorResult) returns (Ack);
+}
+
+service VisualizationService {
+  rpc AnnotateFrame(Frame) returns (Ack);
+} 
