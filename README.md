@@ -1,13 +1,13 @@
 # Multi-person Behavior Recognition System
 
-A modular, offline, gRPC-based system for multi-person behavior analysis from images and videos. The pipeline detects people, tracks them across frames, estimates pose (optionally via MMPose HRNet), extracts features or keypoints, predicts per-person behavior (optionally via MMAction2 ST-GCN), and stores results.
+A modular, offline, gRPC-based system for multi-person behavior analysis from images and videos. The pipeline detects people, tracks them across frames, estimates pose (optionally via ViTPose), extracts features or keypoints, predicts per-person behavior (optionally via TimeSformer), and stores results.
 
 The intended use-cases include:
 
 - Analyzing crowd behavior in images/videos (e.g., meetings, conferences, work floors)
 - Classifying whether people are actively "listening" (meeting/conference) or "working" (on a task)
 
-This repository includes a complete runnable scaffold with a single-command runner, optional integrations for HRNet (MMPose) and ST-GCN (MMAction2), and clear input/output conventions.
+This repository includes a complete runnable scaffold with a single-command runner, optional integrations for ViTPose and TimeSformer, and clear input/output conventions.
 
 ---
 
@@ -21,16 +21,20 @@ This repository includes a complete runnable scaffold with a single-command runn
 ├── scripts/
 │   └── generate_proto.sh
 ├── models/
-│   ├── yolov8n.pt                           # required for detection
-│   ├── hrnet_w32_coco_256x192-*.pth         # optional - MMPose (pose)
-│   └── stgcn_*ntu60*.pth                    # optional - MMAction2 (behavior)
+│   ├── weights/
+│   │   ├── yolov8n.pt                           # required for detection
+│   │   ├── hrnet_w32_coco_256x192-*.pth         # optional - MMPose (pose)
+│   │   └── stgcn_*ntu60*.pth                    # optional - MMAction2 (behavior)
+│   └── config_files/
+│       ├── hrnet_w32_coco_256x192.py            # MMPose config
+│       └── stgcn_8xb16-joint-u100-80e_ntu60-xsub-keypoint-2d.py  # ST-GCN config
 ├── services/
 │   ├── orchestrator_service.py              # orchestrates the full pipeline via gRPC
 │   ├── detection_service.py                 # YOLOv8 person detection
 │   ├── tracking_service.py                  # simple multi-object tracker
-│   ├── pose_service.py                      # pose estimation (MMPose optional; fallback heuristic)
+│   ├── pose_service.py                      # pose estimation (ViTPose optional; fallback heuristic)
 │   ├── feature_service.py                   # bbox-based features (fallback when no pose)
-│   ├── behavior_service.py                  # behavior classification (MMAction2 optional; fallback heuristic)
+│   ├── behavior_service.py                  # behavior classification (TimeSformer optional; fallback heuristic)
 │   ├── aggregation_service.py               # aggregate per-person behaviors (optional)
 │   ├── storage_service.py                   # logs results to SQLite
 │   ├── visualization_service.py             # frame processing service (no image storage)
@@ -63,9 +67,9 @@ Data flow per frame:
 1. Frame source (file/webcam) → JPEG bytes
 2. DetectionService (YOLOv8) → person bounding boxes
 3. TrackingService → per-person track IDs across frames
-4. PoseService (optional MMPose HRNet) → per-person keypoints
+4. PoseService (optional ViTPose) → per-person keypoints
 5. FeatureService (fallback) → bbox features if no pose
-6. BehaviorService (optional MMAction2 ST-GCN) → per-person label + confidence
+6. BehaviorService (optional TimeSformer) → per-person label + confidence
 7. StorageService (SQLite) → persistent logs
 8. VisualizationService → frame processing acknowledgment (no image storage)
 
@@ -86,14 +90,14 @@ Ports (defaults):
 
 Given a frame (from `input/` video or image):
 
-- Detect persons with YOLOv8n (`models/yolov8n.pt`)
+- Detect persons with YOLOv8n (`models/weights/yolov8n.pt`)
 - Assign consistent IDs with a lightweight tracker
 - For each tracked person:
-  - Crop the person region and run pose estimation (MMPose HRNet if configured; otherwise fallback heuristic keypoints)
+  - Crop the person region and run pose estimation (ViTPose if configured; otherwise fallback heuristic keypoints)
   - Build behavior features:
     - If pose is available: flatten keypoints into `[x, y, score, ...]`
     - Otherwise: fallback to bbox-derived features via `FeatureService`
-  - Predict behavior with MMAction2 ST-GCN (if configured) or heuristic fallback
+  - Predict behavior with TimeSformer (if configured) or heuristic fallback
   - Store results to `output/storage.db` and append summary row to `output/meta/*.jsonl`
 - Process frame through visualization service (no image storage)
 
@@ -110,8 +114,8 @@ Core (listed in `requirements.txt`):
 Optional (for real pose/action models):
 
 - torch, torchvision
-- mmengine, mmcv, mmpose
-- mmaction2
+- transformers, huggingface-hub
+- python-dotenv
 
 You can run the entire system without the heavy optional deps; the pipeline will gracefully fall back to simple heuristics.
 
@@ -127,7 +131,7 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Place model weights in `models/`:
+Place model weights in `models/weights/`:
 
 - Required: `yolov8n.pt`
 - Optional: `hrnet_w32_coco_256x192-*.pth`, `stgcn_*ntu60*.pth`
@@ -265,16 +269,13 @@ The system now uses ViTPose as the default pose estimation model, which provides
 
 **Setup:**
 
-1. Create a `.env` file in the project root (copy from `config.env.example`)
+1. Create a `.env` file in the project root
 2. Add your Hugging Face token: `HF_TOKEN=your_token_here`
 3. Get your token from: https://huggingface.co/settings/tokens
 
 ```bash
-# Copy the example config
-cp config.env.example .env
-
-# Edit .env and add your HF_TOKEN
-# HF_TOKEN=your_actual_token_here
+# Create .env file
+echo "HF_TOKEN=your_actual_token_here" > .env
 ```
 
 **Effects:**
@@ -324,8 +325,7 @@ Environment variables:
 
 - `MBRS_INPUT_DIR` — input directory (default: `input/`)
 - `MBRS_OUTPUT_DIR` — output directory (default: `output/`)
-- `HF_TOKEN` — Hugging Face token for ViTPose model access (required for pose estimation)
-- `HF_TOKEN` — Hugging Face token for both ViTPose and TimeSformer models (required for pose estimation and action recognition)
+- `HF_TOKEN` — Hugging Face token for ViTPose and TimeSformer models (required for pose estimation and action recognition)
 
 Model/device notes:
 
@@ -362,7 +362,7 @@ tail -n 20 output/meta/*.jsonl
 
 ## Troubleshooting
 
-- Missing YOLO weights: place `yolov8n.pt` in `models/` (exact path used by `detection_service.py`)
+- Missing YOLO weights: place `yolov8n.pt` in `models/weights/` (exact path used by `detection_service.py`)
 - Ports busy: 50051–50058; stop existing processes or change the port in service files
 - Python command: prefer `python3` if `python` is unavailable on your system
 - gRPC stubs missing: `bash scripts/generate_proto.sh` (run from project root)
