@@ -4,6 +4,7 @@ import subprocess
 import time
 import signal
 import shutil
+import argparse
 from pathlib import Path
 
 # ROOT is the project root (parent of this scripts/ directory)
@@ -18,20 +19,45 @@ SERVICES = [
     ('behavior', 'services/behavior_service.py', '50055'),
     ('aggregation', 'services/aggregation_service.py', '50056'),
     ('storage', 'services/storage_service.py', '50057'),
-    ('viz', 'services/visualization_service.py', '50058'),
 ]
 
 INPUT_DIR = ROOT / 'input'
 OUTPUT_DIR = ROOT / 'output'
-OUTPUT_FRAMES = OUTPUT_DIR / 'frames'
 OUTPUT_META = OUTPUT_DIR / 'meta'
 GENERATED_DIR = ROOT / 'generated'
-RUN_ID = str(int(time.time() * 1000))
+RUN_ID = 'current_run'  # Fixed ID to overwrite files instead of accumulating
+
+def parse_arguments():
+    parser = argparse.ArgumentParser(description='Run Multi-Person Behavior Recognition System')
+    parser.add_argument('--video', '-v', type=str, help='Specific video file to process (relative to input directory)')
+    parser.add_argument('--list', '-l', action='store_true', help='List available video files in input directory')
+    return parser.parse_args()
+
+def list_available_videos():
+    """List all available video files in the input directory."""
+    video_extensions = {'.mp4', '.avi', '.mov', '.mkv', '.wmv', '.flv'}
+    videos = []
+    
+    if INPUT_DIR.exists():
+        for file_path in INPUT_DIR.iterdir():
+            if file_path.is_file() and file_path.suffix.lower() in video_extensions:
+                videos.append(file_path.name)
+    
+    if videos:
+        print("Available video files in input directory:")
+        for i, video in enumerate(sorted(videos), 1):
+            print(f"  {i}. {video}")
+        print(f"\nTo process a specific video, use:")
+        print(f"  python3 scripts/run_all.py --video {videos[0]}")
+    else:
+        print("No video files found in input directory.")
+    
+    return videos
 
 
 def ensure_dirs():
     INPUT_DIR.mkdir(parents=True, exist_ok=True)
-    OUTPUT_FRAMES.mkdir(parents=True, exist_ok=True)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_META.mkdir(parents=True, exist_ok=True)
     GENERATED_DIR.mkdir(parents=True, exist_ok=True)
     # Ensure importable package (even though namespace packages would also work)
@@ -121,11 +147,17 @@ def stream_logs_async(procs):
         threading.Thread(target=_stream, daemon=True).start()
 
 
-def run_orchestrator():
+def run_orchestrator(video_file=None):
     base_env = os.environ.copy()
     base_env['MBRS_INPUT_DIR'] = str(INPUT_DIR)
     base_env['MBRS_OUTPUT_DIR'] = str(OUTPUT_DIR)
     base_env['MBRS_RUN_ID'] = RUN_ID
+    
+    # If specific video file is provided, set it as environment variable
+    if video_file:
+        base_env['MBRS_SPECIFIC_VIDEO'] = video_file
+        print(f'Processing specific video: {video_file}')
+    
     env = _with_pythonpath(base_env)
     print('Running orchestrator on input directory...')
     return subprocess.call([PYTHON, 'services/orchestrator_service.py'], cwd=str(ROOT), env=env)
@@ -149,13 +181,30 @@ def shutdown(procs):
 
 
 def main():
+    args = parse_arguments()
+    
+    # Handle --list argument
+    if args.list:
+        list_available_videos()
+        return
+    
+    # Validate video file if specified
+    if args.video:
+        video_path = INPUT_DIR / args.video
+        if not video_path.exists():
+            print(f"Error: Video file '{args.video}' not found in input directory.")
+            print("Available videos:")
+            list_available_videos()
+            return
+        print(f"Will process video: {args.video}")
+    
     ensure_dirs()
     generate_protos_if_needed()
     procs = start_services()
     try:
         stream_logs_async(procs)
         wait_for_ports([port for _, port, _ in procs], timeout=45)
-        code = run_orchestrator()
+        code = run_orchestrator(args.video if args.video else None)
         if code != 0:
             print(f'Orchestrator exited with code {code}')
     finally:

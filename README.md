@@ -1,6 +1,6 @@
 # Multi-person Behavior Recognition System
 
-A modular, offline, gRPC-based system for multi-person behavior analysis from images and videos. The pipeline detects people, tracks them across frames, estimates pose (optionally via MMPose HRNet), extracts features or keypoints, predicts per-person behavior (optionally via MMAction2 ST-GCN), stores results, and saves annotated frames.
+A modular, offline, gRPC-based system for multi-person behavior analysis from images and videos. The pipeline detects people, tracks them across frames, estimates pose (optionally via MMPose HRNet), extracts features or keypoints, predicts per-person behavior (optionally via MMAction2 ST-GCN), and stores results.
 
 The intended use-cases include:
 
@@ -33,7 +33,7 @@ This repository includes a complete runnable scaffold with a single-command runn
 │   ├── behavior_service.py                  # behavior classification (MMAction2 optional; fallback heuristic)
 │   ├── aggregation_service.py               # aggregate per-person behaviors (optional)
 │   ├── storage_service.py                   # logs results to SQLite
-│   ├── visualization_service.py             # saves annotated frames to disk
+│   ├── visualization_service.py             # frame processing service (no image storage)
 │   └── frame_source_service.py              # frame source helper (minimal implementation)
 ├── clients/
 │   └── local_run.py                         # convenience wrapper to run the orchestrator
@@ -46,7 +46,7 @@ This repository includes a complete runnable scaffold with a single-command runn
 ├── tests/                                   # test files and test utilities
 │   └── package_import_tests.py              # package import validation tests
 ├── input/                                   # place input images/videos here
-└── output/                                  # results: storage.db, frames/, meta/
+└── output/                                  # results: storage.db, meta/
 ```
 
 ---
@@ -67,7 +67,7 @@ Data flow per frame:
 5. FeatureService (fallback) → bbox features if no pose
 6. BehaviorService (optional MMAction2 ST-GCN) → per-person label + confidence
 7. StorageService (SQLite) → persistent logs
-8. VisualizationService → save annotated frames to `output/frames/`
+8. VisualizationService → frame processing acknowledgment (no image storage)
 
 Ports (defaults):
 
@@ -95,7 +95,7 @@ Given a frame (from `input/` video or image):
     - Otherwise: fallback to bbox-derived features via `FeatureService`
   - Predict behavior with MMAction2 ST-GCN (if configured) or heuristic fallback
   - Store results to `output/storage.db` and append summary row to `output/meta/*.jsonl`
-- Save the annotated frame to `output/frames/`
+- Process frame through visualization service (no image storage)
 
 ---
 
@@ -145,8 +145,10 @@ bash scripts/generate_proto.sh
 - Input: put images/videos under `input/` (supports: .jpg, .jpeg, .png, .mp4, .avi, .mov, .mkv)
 - Output:
   - `output/storage.db` — SQLite with table `behaviors(track_id, label, confidence, timestamp)`
-  - `output/frames/*.jpg` — annotated frames per processed step
   - `output/meta/*.jsonl` — per-run summary rows `{source, track_id, label, confidence}`
+  - `output/meta/comprehensive_results_*.json` — comprehensive metadata and analysis results
+
+**Note**: Frame images are not stored to disk. The system focuses on behavior analysis and metadata generation without visual output accumulation.
 
 ---
 
@@ -214,14 +216,18 @@ python tests/package_import_tests.py
 ## Utility modules and testing
 
 ### Utils directory
+
 The `utils/` directory contains helper modules:
+
 - `grpc_helpers.py` - Utilities for gRPC connections and service management
 - `tracking.py` - Implementation of tracking algorithms for multi-object tracking
 - `viz.py` - Visualization helper functions for drawing bounding boxes and annotations
 - `model_weight_download.py` - Utilities for downloading and managing model weights
 
 ### Testing
+
 The `tests/` directory contains:
+
 - `package_import_tests.py` - Validation tests to ensure all required packages can be imported correctly
 
 ## Protocol definitions (summary)
@@ -253,34 +259,62 @@ Services (unary RPCs):
 
 The system will automatically use the real models if these environment variables are set and files exist. Otherwise it falls back to heuristics.
 
-### Pose: MMPose (HRNet)
+### Pose: ViTPose (Default)
+
+The system now uses ViTPose as the default pose estimation model, which provides state-of-the-art pose estimation performance.
+
+**Setup:**
+
+1. Create a `.env` file in the project root (copy from `config.env.example`)
+2. Add your Hugging Face token: `HF_TOKEN=your_token_here`
+3. Get your token from: https://huggingface.co/settings/tokens
 
 ```bash
-# Required when enabling MMPose-based pose
-export MBRS_MMPOSE_CONFIG=/absolute/path/to/mmpose/configs/hrnet/hrnet_w32_coco_256x192.py
-export MBRS_MMPOSE_CKPT=/absolute/path/to/models/hrnet_w32_coco_256x192-*.pth
+# Copy the example config
+cp config.env.example .env
+
+# Edit .env and add your HF_TOKEN
+# HF_TOKEN=your_actual_token_here
 ```
 
-Effects:
+**Effects:**
 
-- `services/pose_service.py` loads MMPose HRNet via mmpose APIs and outputs real keypoints per person.
+- `services/pose_service.py` loads ViTPose via Hugging Face Transformers and outputs real keypoints per person
+- Automatically uses GPU if available, falls back to CPU
+- No need to download or configure model weights manually
 
-### Behavior: MMAction2 (ST-GCN)
+**Fallback:**
 
-```bash
-# Required when enabling MMAction2-based behavior
-export MBRS_MMACTION_CONFIG=/absolute/path/to/mmaction2/configs/skeleton/stgcn/stgcn_...py
-export MBRS_MMACTION_CKPT=/absolute/path/to/models/stgcn_*ntu60*.pth
-```
+- If ViTPose is not configured, the system will return empty keypoints and skip behavior analysis
 
-Effects:
+### Behavior: TimeSformer (Video Action Recognition)
 
-- `services/behavior_service.py` consumes flattened keypoints and runs ST-GCN via mmaction2 to produce labels/confidences.
+The system now uses TimeSformer for video-based action recognition, which provides state-of-the-art performance on action classification tasks.
 
-Notes:
+**Setup:**
 
-- Ensure compatible versions of torch/torchvision/mmengine/mmcv/mmpose/mmaction2
-- The orchestrator will pass pose keypoints directly to the behavior service when available; otherwise it sends bbox-derived features from `FeatureService`.
+1. Ensure your `.env` file contains `HF_TOKEN=your_token_here`
+2. The same Hugging Face token used for ViTPose will work for TimeSformer
+
+**How it works:**
+
+- **Frame Collection**: For each detected person, the system collects cropped images across multiple video frames
+- **Larger Cropping**: People are cropped with 30% padding around the YOLO bounding box for better context
+- **Sequence Processing**: After collecting 8 frames, TimeSformer processes the sequence to classify actions
+- **Action Labels**: Uses Kinetics-400 dataset classes (400+ action categories)
+
+**Effects:**
+
+- `services/behavior_service.py` now processes video sequences of cropped person images
+- Automatically handles frame collection and sequence management per person
+- Provides real-time action classification as sequences become available
+
+**Technical Details:**
+
+- **Model**: `facebook/timesformer-base-finetuned-k400`
+- **Input**: 8 evenly-spaced frames per person sequence
+- **Output**: Action label + confidence score
+- **Device**: Automatically uses GPU if available, falls back to CPU
 
 ---
 
@@ -290,8 +324,8 @@ Environment variables:
 
 - `MBRS_INPUT_DIR` — input directory (default: `input/`)
 - `MBRS_OUTPUT_DIR` — output directory (default: `output/`)
-- `MBRS_MMPOSE_CONFIG` / `MBRS_MMPOSE_CKPT` — enable MMPose HRNet
-- `MBRS_MMACTION_CONFIG` / `MBRS_MMACTION_CKPT` — enable MMAction2 ST-GCN
+- `HF_TOKEN` — Hugging Face token for ViTPose model access (required for pose estimation)
+- `HF_TOKEN` — Hugging Face token for both ViTPose and TimeSformer models (required for pose estimation and action recognition)
 
 Model/device notes:
 
@@ -302,15 +336,26 @@ Model/device notes:
 ## Storage and outputs
 
 - SQLite DB at `output/storage.db` with per-person `BehaviorResult` rows
-- Annotated frames under `output/frames/` (one JPEG per step)
+- **Comprehensive JSON metadata** under `output/meta/comprehensive_results_*.json` containing:
+  - Video processing summary and statistics
+  - Per-frame detection and behavior data
+  - Per-track analysis across the entire video sequence
+  - Detection, pose, and behavior confidence metrics
 - Run summaries under `output/meta/*.jsonl`
+
+**File Management**: The system uses fixed filenames (`current_run`) to avoid accumulation of output files. Each pipeline run overwrites the previous results, keeping the output directory clean.
 
 Quick inspection:
 
 ```bash
+# View comprehensive results
+cat output/meta/comprehensive_results_*.json | jq '.'
+
+# View SQLite results
 sqlite3 output/storage.db "SELECT * FROM behaviors ORDER BY timestamp DESC LIMIT 10;"
-ls output/frames | head -n 10
- tail -n 20 output/meta/*.jsonl
+
+# View run summaries
+tail -n 20 output/meta/*.jsonl
 ```
 
 ---
@@ -319,10 +364,10 @@ ls output/frames | head -n 10
 
 - Missing YOLO weights: place `yolov8n.pt` in `models/` (exact path used by `detection_service.py`)
 - Ports busy: 50051–50058; stop existing processes or change the port in service files
-- macOS GUI/headless: visualization writes frames to disk, no window required
 - Python command: prefer `python3` if `python` is unavailable on your system
 - gRPC stubs missing: `bash scripts/generate_proto.sh` (run from project root)
-- Optional deps not found: install MMPose/MMAction2 only if you enable them
+- ViTPose not working: ensure `HF_TOKEN` is set in `.env` file and you have internet access for model download
+- TimeSformer not working: ensure `HF_TOKEN` is set in `.env` file and you have internet access for model download
 
 ---
 
@@ -338,4 +383,4 @@ ls output/frames | head -n 10
 
 ## License
 
-This repository is provided for research and prototyping. Review third-party model licenses (Ultralytics, MMPose, MMAction2) before production use.
+This repository is provided for research and prototyping. Review third-party model licenses (Ultralytics, ViTPose, TimeSformer) before production use.

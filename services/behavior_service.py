@@ -6,17 +6,66 @@ import generated.services_pb2_grpc as pb2_grpc
 import os
 from pathlib import Path
 import numpy as np
+import cv2
+from PIL import Image
+import torch
+import av
+from transformers import AutoImageProcessor, TimesformerForVideoClassification
+from dotenv import load_dotenv
+from huggingface_hub import login
 
-# MMAction2 ST-GCN integration (required now for behavior inference)
-MMACTION_AVAILABLE = False
-PREDICT_ACTION = None
+# Load environment variables
+load_dotenv()
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-WEIGHTS_DIR = ROOT_DIR / 'models' / 'weights'
-CONFIG_DIR = ROOT_DIR / 'models' / 'config_files'
-DEFAULT_STGCN = next(WEIGHTS_DIR.glob('stgcn_*ntu60*joint*2d*.pth'), None)
-MMACTION_CONFIG = os.environ.get('MBRS_MMACTION_CONFIG', str(next(CONFIG_DIR.glob('**/stgcn_*joint*u100*keypoint-2d*.py'), '')))
-MMACTION_CKPT = os.environ.get('MBRS_MMACTION_CKPT', str(DEFAULT_STGCN) if DEFAULT_STGCN else '')
+# Get the token from env vars
+HUGGINGFACE_TOKEN = os.getenv("HF_TOKEN")
+if not HUGGINGFACE_TOKEN:
+    print('[Behavior][WARNING] HF_TOKEN not found. Please set it in your .env file for TimeSformer to work.')
+    HUGGINGFACE_TOKEN = None
+
+# Initialize device
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# TimeSformer model initialization
+ACTION_MODEL = None
+ACTION_PROCESSOR = None
+ACTION_AVAILABLE = False
+
+try:
+    if HUGGINGFACE_TOKEN:
+        # Login to Hugging Face Hub
+        print(f'[Behavior] Attempting to login to HuggingFace with token: {HUGGINGFACE_TOKEN[:10]}...')
+        login(HUGGINGFACE_TOKEN)
+        print('[Behavior] Successfully logged in to HuggingFace')
+        
+        print(f'[Behavior] Initializing TimeSformer model on device: {device}')
+        print('[Behavior] Loading processor: MCG-NJU/videomae-base-finetuned-kinetics')
+        
+        # Use the correct model name from the reference code
+        action_processor = AutoImageProcessor.from_pretrained("MCG-NJU/videomae-base-finetuned-kinetics", token=HUGGINGFACE_TOKEN)
+        print('[Behavior] Processor loaded successfully')
+        
+        print('[Behavior] Loading model: facebook/timesformer-base-finetuned-k400')
+        action_model = TimesformerForVideoClassification.from_pretrained("facebook/timesformer-base-finetuned-k400", token=HUGGINGFACE_TOKEN).to(device)
+        print('[Behavior] Model loaded successfully')
+        
+        ACTION_MODEL = action_model
+        ACTION_PROCESSOR = action_processor
+        ACTION_AVAILABLE = True
+        print('[Behavior] TimeSformer model ready')
+        print(f'[Behavior] Available classes: {len(action_model.config.id2label)}')
+        print(f'[Behavior] Sample classes: {list(action_model.config.id2label.values())[:10]}')
+        print(f'[Behavior] Model device: {action_model.device}')
+        print(f'[Behavior] Model dtype: {next(action_model.parameters()).dtype}')
+    else:
+        print('[Behavior][ERROR] HF_TOKEN not set. TimeSformer initialization skipped.')
+        print('[Behavior] Please set HF_TOKEN environment variable with your HuggingFace token')
+except Exception as e:
+    print(f'[Behavior][ERROR] Failed to initialize TimeSformer: {e}')
+    print(f'[Behavior] Error type: {type(e).__name__}')
+    import traceback
+    traceback.print_exc()
+    ACTION_AVAILABLE = False
 
 MAX_MSG = 100 * 1024 * 1024
 GRPC_OPTIONS = (
@@ -24,102 +73,167 @@ GRPC_OPTIONS = (
     ('grpc.max_receive_message_length', MAX_MSG),
 )
 
+# Number of frames required for behavior classification
+SEQUENCE_LENGTH = 8  # Number of frames to collect before classification
 
-def _flatten_to_coco_array(kps_flat):
-    arr = np.array(kps_flat, dtype=np.float32)
-    if arr.size == 17 * 3:
-        return arr.reshape(17, 3)
-    if arr.size == 17 * 2:
-        arr2 = np.zeros((17, 3), dtype=np.float32)
-        arr2[:, :2] = arr.reshape(17, 2)
-        arr2[:, 2] = 1.0
-        return arr2
-    return np.zeros((0, 3), dtype=np.float32)
+def sample_n_frames(frames, n=8):
+    """
+    Sample n frames evenly from the sequence.
+    """
+    if len(frames) < n:
+        # If we have fewer frames than requested, duplicate the last frame
+        last_frame = frames[-1] if frames else None
+        while len(frames) < n:
+            frames.append(last_frame)
+        return frames
+    
+    # Sample evenly spaced frames
+    interval = len(frames) / n
+    sampled_frames = [frames[int(i * interval)] for i in range(n)]
+    return sampled_frames
 
+def classify_action_from_crop_sequence(crop_sequence):
+    """
+    Classify action from a sequence of cropped person images.
+    Args:
+        crop_sequence: List of PIL Images (cropped person regions)
+    Returns:
+        tuple: (label, confidence)
+    """
+    try:
+        if not ACTION_AVAILABLE or ACTION_MODEL is None or ACTION_PROCESSOR is None:
+            print('[Behavior][ERROR] TimeSformer not available')
+            raise RuntimeError("TimeSformer model not available")
+        
+        # Ensure we have exactly 8 frames
+        if len(crop_sequence) != SEQUENCE_LENGTH:
+            print(f'[Behavior][WARNING] Expected {SEQUENCE_LENGTH} frames, got {len(crop_sequence)}')
+            crop_sequence = sample_n_frames(crop_sequence, SEQUENCE_LENGTH)
+        
+        print(f'[Behavior] Processing {len(crop_sequence)} frames for action classification')
+        
+        # Convert PIL Images to numpy arrays (RGB format)
+        video_frames = []
+        for pil_img in crop_sequence:
+            # Convert PIL to numpy array in RGB format
+            np_img = np.array(pil_img)
+            if len(np_img.shape) == 3 and np_img.shape[2] == 3:
+                video_frames.append(np_img)
+            else:
+                print(f'[Behavior][WARNING] Skipping invalid frame shape: {np_img.shape}')
+                continue
+        
+        if len(video_frames) != SEQUENCE_LENGTH:
+            print(f'[Behavior][ERROR] Invalid number of video frames: {len(video_frames)}')
+            raise RuntimeError(f"Invalid number of video frames: {len(video_frames)}")
+        
+        print(f'[Behavior] Converted {len(video_frames)} frames to numpy arrays')
+        
+        # Preprocess video frames and prepare batch tensor
+        print('[Behavior] Preparing inputs with processor...')
+        inputs = ACTION_PROCESSOR(list(video_frames), return_tensors="pt").to(device)
+        print(f'[Behavior] Processor inputs prepared: {type(inputs)}')
+        print(f'[Behavior] Input keys: {list(inputs.keys())}')
+        for key, value in inputs.items():
+            print(f'[Behavior] Input {key}: shape={value.shape}, dtype={value.dtype}, device={value.device}')
+        
+        # Inference
+        print('[Behavior] Running TimeSformer inference...')
+        ACTION_MODEL.eval()
+        with torch.no_grad():
+            print('[Behavior] Model in eval mode, running forward pass...')
+            outputs = ACTION_MODEL(**inputs)
+            print(f'[Behavior] Model outputs: {type(outputs)}')
+            print(f'[Behavior] Output attributes: {dir(outputs)}')
+            logits = outputs.logits
+            print(f'[Behavior] Logits shape: {logits.shape}')
+            print(f'[Behavior] Logits dtype: {logits.dtype}')
+            print(f'[Behavior] Logits device: {logits.device}')
+        
+        # Get predicted label and confidence
+        print('[Behavior] Computing probabilities...')
+        probabilities = torch.softmax(logits, dim=-1)
+        print(f'[Behavior] Probabilities shape: {probabilities.shape}')
+        print(f'[Behavior] Probabilities sum: {probabilities.sum().item():.6f}')
+        
+        predicted_label_idx = logits.argmax(-1).item()
+        print(f'[Behavior] Predicted label index: {predicted_label_idx}')
+        
+        confidence = probabilities[0][predicted_label_idx].item()
+        print(f'[Behavior] Confidence score: {confidence:.6f}')
+        
+        predicted_label = ACTION_MODEL.config.id2label[predicted_label_idx]
+        print(f'[Behavior] Predicted label: {predicted_label}')
+        
+        print(f'[Behavior] TimeSformer inference OK: label={predicted_label}, confidence={confidence:.3f}')
+        return predicted_label, confidence
+        
+    except Exception as e:
+        print(f'[Behavior][ERROR] Action classification failed: {e}')
+        import traceback
+        traceback.print_exc()
+        # Remove fallback - let the error propagate
+        raise
 
-def _coco_to_ntu(coco_kps):
-    if coco_kps.shape != (17, 3):
-        return np.zeros((25, 3), dtype=np.float32)
-    ntu_kps = np.zeros((25, 3), dtype=np.float32)
-
-    def midpoint(i1, i2):
-        return (coco_kps[i1] + coco_kps[i2]) / 2.0
-
-    ntu_kps[0] = midpoint(11, 12)
-    ntu_kps[1] = midpoint(5, 6)
-    ntu_kps[2] = midpoint(5, 6)
-    ntu_kps[3] = coco_kps[0]
-    ntu_kps[4] = coco_kps[5]
-    ntu_kps[5] = coco_kps[7]
-    ntu_kps[6] = coco_kps[9]
-    ntu_kps[7] = coco_kps[9]
-    ntu_kps[8] = coco_kps[6]
-    ntu_kps[9] = coco_kps[8]
-    ntu_kps[10] = coco_kps[10]
-    ntu_kps[11] = coco_kps[10]
-    ntu_kps[12] = coco_kps[11]
-    ntu_kps[13] = coco_kps[13]
-    ntu_kps[14] = coco_kps[15]
-    ntu_kps[15] = coco_kps[12]
-    ntu_kps[16] = coco_kps[14]
-    ntu_kps[17] = coco_kps[16]
-    ntu_kps[18] = midpoint(5, 6)
-    ntu_kps[19] = coco_kps[9]
-    ntu_kps[20] = coco_kps[9]
-    ntu_kps[21] = coco_kps[10]
-    ntu_kps[22] = coco_kps[10]
-    # 23,24 are zeros
-    return ntu_kps
-
-
-try:
-    if MMACTION_CONFIG and MMACTION_CKPT and os.path.exists(MMACTION_CONFIG) and os.path.exists(MMACTION_CKPT):
-        print(f'[Behavior] Initializing ST-GCN from {MMACTION_CKPT} (config={MMACTION_CONFIG})')
-        from mmaction.apis import init_recognizer, inference_recognizer
-        _act_model = init_recognizer(MMACTION_CONFIG, MMACTION_CKPT, device='cpu')
-
-        def _predict_from_keypoints(kps_flat):
-            coco = _flatten_to_coco_array(kps_flat)
-            if coco.size == 0:
-                raise ValueError('Invalid COCO keypoints length')
-            ntu = _coco_to_ntu(coco)
-            keypoint = ntu[:, :2][None, None, :, :]
-            keypoint_score = ntu[:, 2][None, None, :]
-            inputs = dict(keypoint=keypoint, keypoint_score=keypoint_score)
-            result = inference_recognizer(_act_model, inputs)
-            label, score = result[0]
-            print(f'[Behavior] ST-GCN inference OK: label={label}, score={score:.3f}')
-            return label, float(score)
-
-        PREDICT_ACTION = _predict_from_keypoints
-        MMACTION_AVAILABLE = True
-        print('[Behavior] ST-GCN ready')
-    else:
-        print('[Behavior][ERROR] ST-GCN not configured (set MBRS_MMACTION_CONFIG / MBRS_MMACTION_CKPT). Behavior inference unavailable.')
-except Exception as e:
-    print(f'[Behavior][ERROR] Failed to initialize ST-GCN: {e}. Behavior inference unavailable.')
-    MMACTION_AVAILABLE = False
-
+# Note: Frame accumulation is now handled by the orchestrator
+# The behavior service receives crop sequences directly in requests
 
 class BehaviorServicer(pb2_grpc.BehaviorServiceServicer):
     def __init__(self):
-        if MMACTION_AVAILABLE:
-            print('BehaviorService (MMAction2 ST-GCN) ready')
+        if ACTION_AVAILABLE:
+            print('BehaviorService initialized with TimeSformer (video action recognition)')
         else:
-            print('BehaviorService initialized without ST-GCN (PredictBehavior returns unknown)')
+            print('BehaviorService initialized without TimeSformer (PredictBehavior returns unknown)')
+
+    # Note: GetSequenceLength is no longer needed since frame accumulation is handled by orchestrator
 
     def PredictBehavior(self, request, context):
-        if MMACTION_AVAILABLE and PREDICT_ACTION is not None and request.features:
+        """
+        Predict behavior from crop sequences sent by the orchestrator.
+        The orchestrator now sends the crop sequence directly in the request.
+        """
+        track_id = request.track_id
+        print(f'[Behavior] PredictBehavior called for track {track_id}')
+        
+        if not ACTION_AVAILABLE:
+            print('[Behavior][ERROR] TimeSformer not available')
+            raise RuntimeError("TimeSformer model not available")
+        
+        # Check if crop sequence is provided in the request
+        if not hasattr(request, 'crop_sequence') or not request.crop_sequence:
+            print(f'[Behavior][ERROR] Track {track_id}: No crop sequence provided in request')
+            raise RuntimeError(f"Track {track_id}: No crop sequence provided in request")
+        
+        crop_sequence_bytes = request.crop_sequence
+        print(f'[Behavior] Track {track_id}: Received {len(crop_sequence_bytes)} crops in request')
+        
+        # Convert bytes back to PIL Images for processing
+        crop_sequence_pil = []
+        for crop_bytes in crop_sequence_bytes:
             try:
-                label, conf = PREDICT_ACTION(list(request.features))
-                return pb2.BehaviorResult(track_id=request.track_id, label=str(label), confidence=float(conf))
+                import io
+                from PIL import Image
+                crop_pil = Image.open(io.BytesIO(crop_bytes))
+                crop_sequence_pil.append(crop_pil)
             except Exception as e:
-                print(f'[Behavior][ERROR] ST-GCN inference failed: {e}')
-                return pb2.BehaviorResult(track_id=request.track_id, label='unknown', confidence=0.0)
-
-        print('[Behavior][ERROR] ST-GCN unavailable or empty features; returning unknown')
-        return pb2.BehaviorResult(track_id=request.track_id, label='unknown', confidence=0.0)
-
+                print(f'[Behavior][WARNING] Failed to convert crop bytes to PIL Image: {e}')
+                continue
+        
+        print(f'[Behavior] Track {track_id}: Successfully converted {len(crop_sequence_pil)} crops to PIL Images')
+        
+        # Check if we have enough frames
+        if len(crop_sequence_pil) < SEQUENCE_LENGTH:
+            print(f'[Behavior][ERROR] Track {track_id}: Only {len(crop_sequence_pil)} frames, need {SEQUENCE_LENGTH}')
+            raise RuntimeError(f"Track {track_id}: Only {len(crop_sequence_pil)} frames, need {SEQUENCE_LENGTH}")
+        
+        # Process the crop sequence directly
+        try:
+            label, confidence = classify_action_from_crop_sequence(crop_sequence_pil)
+            print(f'[Behavior] Successfully classified track {track_id}: {label} ({confidence:.3f})')
+            return pb2.BehaviorResult(track_id=track_id, label=str(label), confidence=float(confidence))
+        except Exception as e:
+            print(f'[Behavior][ERROR] Failed to classify track {track_id}: {e}')
+            raise RuntimeError(f"Failed to classify track {track_id}: {e}")
 
 def serve():
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=4), options=GRPC_OPTIONS)

@@ -47,6 +47,7 @@ message Tracks {
 message FeatureSequence {
   int32 track_id = 1;
   repeated float features = 2; // flattened feature vector per window
+  repeated bytes crop_sequence = 3; // sequence of cropped images for behavior analysis
 }
 
 message BehaviorResult {

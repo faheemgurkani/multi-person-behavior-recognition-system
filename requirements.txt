@@ -6,6 +6,11 @@ numpy
 ultralytics
 torch>=1.12.0
 torchvision
+transformers
+pillow
+python-dotenv
+huggingface-hub
+av
 # mmcv
 # mmpose
 # mmaction2 

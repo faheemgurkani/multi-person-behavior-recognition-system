@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 OUTPUT_ROOT = Path(os.environ.get('MBRS_OUTPUT_DIR', str(ROOT_DIR / 'output')))
-RUN_ID = os.environ.get('MBRS_RUN_ID', str(int(time.time() * 1000)))
+RUN_ID = os.environ.get('MBRS_RUN_ID', 'current_run')  # Fixed ID to overwrite files instead of accumulating
 DB_PATH = OUTPUT_ROOT / f'storage_{RUN_ID}.db'
 
 MAX_MSG = 100 * 1024 * 1024
