@@ -60,11 +60,32 @@ message BehaviorResults {
   repeated BehaviorResult behaviors = 1;
 }
 
+// New message for per-person behavior summary
+message PersonBehaviorSummary {
+  int32 track_id = 1;
+  string dominant_behavior = 2; // Most prevalent behavior (majority voting)
+  float dominant_confidence = 3; // Confidence of dominant behavior
+  map<string, int32> behavior_counts = 4; // Count of each behavior type
+  map<string, float> behavior_confidences = 5; // Average confidence per behavior type
+  int32 total_predictions = 6; // Total number of behavior predictions
+  bool is_video_input = 7; // Whether input was video (affects majority voting)
+}
+
+// New message for comprehensive behavior analysis
+message BehaviorAnalysisSummary {
+  repeated PersonBehaviorSummary person_summaries = 1;
+  map<string, int32> overall_behavior_counts = 2; // Total counts across all people
+  int32 total_people_analyzed = 3;
+  float average_confidence = 4;
+}
+
 message SceneSummary {
   int32 total_people = 1;
   int32 listening_count = 2;
   int32 working_count = 3;
   float listening_ratio = 4;
+  // New fields for enhanced behavior analysis
+  BehaviorAnalysisSummary behavior_analysis = 5;
 }
 
 message Ack { bool ok = 1; string msg = 2; }
@@ -92,6 +113,8 @@ service BehaviorService {
 
 service AggregationService {
   rpc AggregateBehaviors(BehaviorResults) returns (SceneSummary);
+  // New RPC for generating per-person behavior summaries
+  rpc GeneratePersonBehaviorSummaries(BehaviorResults) returns (BehaviorAnalysisSummary);
 }
  
 service StorageService {

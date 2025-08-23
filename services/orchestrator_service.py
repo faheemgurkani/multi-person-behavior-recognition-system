@@ -69,8 +69,12 @@ VIDEO_METADATA = {
         'pose_confidence_scores': [],
         'behavior_predictions': [],
         'bounding_boxes': []
-    })
+    }),
+    'behavior_analysis': None  # Will store the comprehensive behavior analysis
 }
+
+# Global storage for all behavior results across the entire video
+ALL_BEHAVIOR_RESULTS = []
 
 # Frame processing configuration
 POSE_PROCESSING_INTERVAL = 8  # Process pose every 8th frame
@@ -126,6 +130,13 @@ def update_metadata_for_frame(frame_idx, tracks, frame_results):
             if label not in VIDEO_METADATA['behavior_summary']['behavior_labels']:
                 VIDEO_METADATA['behavior_summary']['behavior_labels'][label] = 0
             VIDEO_METADATA['behavior_summary']['behavior_labels'][label] += 1
+            
+            # Update per-track behavior predictions
+            VIDEO_METADATA['per_track_data'][track_id]['behavior_predictions'].append({
+                'label': frame_result['label'],
+                'confidence': frame_result['confidence'],
+                'frame': frame_idx
+            })
     
     VIDEO_METADATA['per_frame_data'].append(frame_data)
     VIDEO_METADATA['total_frames'] += 1
@@ -186,6 +197,54 @@ def reset_frame_counters():
     global TRACK_FRAME_COUNTERS
     TRACK_FRAME_COUNTERS.clear()
     print('[Orchestrator] Frame counters reset for new video processing')
+
+def generate_behavior_summaries(agg_stub):
+    """Generate comprehensive behavior summaries using the aggregation service."""
+    global ALL_BEHAVIOR_RESULTS, VIDEO_METADATA
+    
+    if not ALL_BEHAVIOR_RESULTS:
+        print('[Orchestrator] No behavior results to summarize')
+        return None
+    
+    print(f'[Orchestrator] Generating behavior summaries for {len(ALL_BEHAVIOR_RESULTS)} results')
+    
+    # Create BehaviorResults message
+    behavior_results = pb2.BehaviorResults(behaviors=ALL_BEHAVIOR_RESULTS)
+    
+    try:
+        # Call the aggregation service to generate person behavior summaries
+        behavior_analysis = agg_stub.GeneratePersonBehaviorSummaries(behavior_results)
+        
+        # Store the behavior analysis in metadata
+        VIDEO_METADATA['behavior_analysis'] = {
+            'total_people_analyzed': behavior_analysis.total_people_analyzed,
+            'average_confidence': behavior_analysis.average_confidence,
+            'overall_behavior_counts': dict(behavior_analysis.overall_behavior_counts),
+            'person_summaries': []
+        }
+        
+        # Extract person summaries
+        for person_summary in behavior_analysis.person_summaries:
+            person_data = {
+                'track_id': person_summary.track_id,
+                'dominant_behavior': person_summary.dominant_behavior,
+                'dominant_confidence': person_summary.dominant_confidence,
+                'behavior_counts': dict(person_summary.behavior_counts),
+                'behavior_confidences': dict(person_summary.behavior_confidences),
+                'total_predictions': person_summary.total_predictions,
+                'is_video_input': person_summary.is_video_input
+            }
+            VIDEO_METADATA['behavior_analysis']['person_summaries'].append(person_data)
+        
+        print(f'[Orchestrator] Behavior summaries generated for {behavior_analysis.total_people_analyzed} people')
+        print(f'[Orchestrator] Overall behavior counts: {dict(behavior_analysis.overall_behavior_counts)}')
+        print(f'[Orchestrator] Average confidence: {behavior_analysis.average_confidence:.3f}')
+        
+        return behavior_analysis
+        
+    except Exception as e:
+        print(f'[Orchestrator][ERROR] Failed to generate behavior summaries: {e}')
+        return None
 
 def save_comprehensive_metadata():
     """Save comprehensive metadata to JSON file."""
@@ -297,7 +356,8 @@ def run(video_path=0):
     pose_stub = pb2_grpc.PoseServiceStub(grpc.insecure_channel(POSE_ADDR, options=GRPC_OPTIONS))
     beh_stub = pb2_grpc.BehaviorServiceStub(grpc.insecure_channel(BEHAVIOR_ADDR, options=GRPC_OPTIONS))
     storage_stub = pb2_grpc.StorageServiceStub(grpc.insecure_channel(STORAGE_ADDR, options=GRPC_OPTIONS))
-    print('[Orchestrator] Services connected (Visualization service disabled)')
+    agg_stub = pb2_grpc.AggregationServiceStub(grpc.insecure_channel('localhost:50056', options=GRPC_OPTIONS))
+    print('[Orchestrator] Services connected (including Aggregation service)')
 
     sources = []
     if SPECIFIC_VIDEO:
@@ -394,6 +454,10 @@ def run(video_path=0):
                         br = beh_stub.PredictBehavior(feat_msg)
                         print(f"[Orchestrator] Store result track {tr.track_id}: {br.label} ({br.confidence:.2f})")
                         storage_stub.LogResult(br)
+                        
+                        # Add to global behavior results for summary generation
+                        ALL_BEHAVIOR_RESULTS.append(br)
+                        
                         row = {'source': src, 'frame': frame_idx, 'track_id': br.track_id, 'label': br.label, 'confidence': br.confidence}
                         meta_out.write(json.dumps(row)+'\n')
                         frame_results.append({'track_id': br.track_id, 'label': br.label, 'confidence': br.confidence})
@@ -489,7 +553,11 @@ def run(video_path=0):
                                 
                                 print(f"[Orchestrator] Frame {frame_idx}: Store result track {tr.track_id}: {br.label} ({br.confidence:.2f})")
                                 storage_stub.LogResult(br)
-                                row = {'source': src, 'frame': frame_idx, 'track_id': br.track_id, 'label': br.label, 'confidence': br.confidence}
+                                
+                                # Add to global behavior results for summary generation
+                                ALL_BEHAVIOR_RESULTS.append(br)
+                                
+                                row = {'source': src, 'frame_idx': frame_idx, 'track_id': br.track_id, 'label': br.label, 'confidence': br.confidence}
                                 meta_out.write(json.dumps(row)+'\n')
                                 frame_results.append({'track_id': br.track_id, 'label': br.label, 'confidence': br.confidence})
                                 
@@ -512,10 +580,62 @@ def run(video_path=0):
                 frame_idx += 1
             cap.release()
     
+    # Generate behavior summaries before saving metadata
+    print('[Orchestrator] Generating behavior summaries...')
+    behavior_analysis = generate_behavior_summaries(agg_stub)
+    if behavior_analysis:
+        print('[Orchestrator] Behavior summaries generated successfully')
+    else:
+        print('[Orchestrator] Warning: Failed to generate behavior summaries')
+    
     # Save comprehensive metadata
     VIDEO_METADATA['processing_end_time'] = int(time.time() * 1000)
     metadata_path = save_comprehensive_metadata()
     print(f'[Orchestrator] Video processing completed. Results saved to: {metadata_path}')
+    
+    # Generate user-friendly reports
+    print('[Orchestrator] Generating user-friendly reports...')
+    try:
+        from services.report_generator_service import ReportGenerator
+        report_generator = ReportGenerator(OUTPUT_DIR)
+        
+        # Generate comprehensive user-friendly report
+        user_report_path = report_generator.generate_user_friendly_report()
+        print(f'[Orchestrator] User-friendly report generated: {user_report_path}')
+        
+        # Generate executive summary
+        executive_summary = report_generator.generate_executive_summary()
+        print('[Orchestrator] Executive summary generated')
+        
+        # Save executive summary to a separate file
+        summary_path = os.path.join(META_DIR, f'executive_summary_{RUN_ID}.md')
+        with open(summary_path, 'w') as f:
+            f.write(executive_summary)
+        print(f'[Orchestrator] Executive summary saved to: {summary_path}')
+        
+    except Exception as e:
+        print(f'[Orchestrator][ERROR] Failed to generate user-friendly reports: {e}')
+        print('[Orchestrator] Technical outputs are still available for analysis')
+    
+    # Generate visual outputs (annotated videos/images)
+    print('[Orchestrator] Generating visual outputs...')
+    try:
+        from services.visualization_service import VisualOutputGenerator
+        visual_generator = VisualOutputGenerator(OUTPUT_DIR)
+        
+        # Generate visual outputs based on comprehensive results
+        visual_outputs = visual_generator.generate_visual_summary(metadata_path)
+        
+        if visual_outputs:
+            print('[Orchestrator] Visual outputs generated successfully:')
+            for output_type, output_path in visual_outputs.items():
+                print(f'  - {output_type}: {output_path}')
+        else:
+            print('[Orchestrator] No visual outputs generated (no behavior data with bounding boxes)')
+            
+    except Exception as e:
+        print(f'[Orchestrator][ERROR] Failed to generate visual outputs: {e}')
+        print('[Orchestrator] Technical outputs and reports are still available')
 
 if __name__=='__main__':
     run(INPUT_DIR) 
